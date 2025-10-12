@@ -98,41 +98,65 @@ def extract_questions_from_text(text):
         return []
         
     questions = []
-    sentences = re.split(r'(?<=[.!?])\s+', text)
+    # Better sentence splitting that handles abbreviations
+    sentences = re.split(r'(?<=[.!?])\s+(?=[A-Z])', text)
     
-    # Limit number of sentences to process for performance
-    sentences = sentences[:50]  # Process max 50 sentences
+    # Process more sentences for better coverage
+    sentences = sentences[:100]  # Increased from 50 to 100
 
     for sent in sentences:
         sent = sent.strip()
         if len(sent.split()) < 4:  
             continue
             
-        # Multiple patterns for better question detection
+        # Expanded patterns for better question detection
         patterns = [
             r"^(.*?)\s+(is|are|was|were)\s+(.*)",
             r"^(.*?)\s+(means|refers to)\s+(.*)",
-            r"^(.*?)\s+(can be defined as|is defined as)\s+(.*)"
+            r"^(.*?)\s+(can be defined as|is defined as)\s+(.*)",
+            r"^(.*?)\s+(known as|called)\s+(.*)",
+            r"^(.*?)\s+(refers to|denotes)\s+(.*)",
+            r"^(The|A|An)\s+(.*?)\s+(is|are)\s+(.*)"
         ]
         
         for pattern in patterns:
             match = re.match(pattern, sent, re.IGNORECASE)
             if match:
-                subject, _, desc = match.groups()
-                if len(subject.split()) >= 1 and len(desc.split()) >= 1:
-                    questions.append({
-                        "question": f"What is {subject.strip()}?",
-                        "answer": desc.strip(),
-                        "source_sentence": sent
-                    })
-                    break  # Use first matching pattern
+                groups = match.groups()
+                if len(groups) >= 3:
+                    # Handle different pattern groups
+                    if len(groups) == 3:
+                        subject, _, desc = groups
+                    else:  # For the last pattern with 4 groups
+                        subject = f"{groups[0]} {groups[1]}"
+                        desc = groups[3]
+                    
+                    if len(subject.split()) >= 1 and len(desc.split()) >= 1:
+                        # Clean up the subject - remove trailing punctuation
+                        subject = re.sub(r'[.,;:]$', '', subject.strip())
+                        questions.append({
+                            "question": f"What is {subject}?",
+                            "answer": desc.strip(),
+                            "source_sentence": sent
+                        })
+                        break  # Use first matching pattern
 
-    # Fallback: use key sentences
-    if not questions and len(sentences) > 0:
-        important_sentences = [s for s in sentences if len(s.split()) > 6][:5]
+    # Improved fallback: use key sentences with more diversity
+    if len(questions) < 5 and len(sentences) > 0:
+        # Filter for substantial sentences
+        important_sentences = [s for s in sentences if len(s.split()) > 8][:10]
         for i, sent in enumerate(important_sentences):
+            # Create different question types for variety
+            question_types = [
+                "What is the main point?",
+                "What does this describe?",
+                "What key information is provided?",
+                "What concept is explained here?",
+                "What is being discussed?"
+            ]
+            q_type = random.choice(question_types)
             questions.append({
-                "question": f"What is the key point?",
+                "question": q_type,
                 "answer": sent,
                 "source_sentence": sent
             })
@@ -148,7 +172,7 @@ def generate_smart_distractors(answer, n=3):
     distractors = set()
 
     # Quick synonym replacement (limited attempts)
-    for _ in range(min(10, n*2)):
+    for _ in range(min(15, n*3)):  # Increased attempts
         if len(distractors) >= n:
             break
         new_words = words.copy()
@@ -156,16 +180,29 @@ def generate_smart_distractors(answer, n=3):
         try:
             syns = wordnet.synsets(words[idx])
             if syns:
-                lemma = syns[0].lemmas()[0].name().replace("_", " ")
-                if lemma.lower() != words[idx].lower():
-                    new_words[idx] = lemma
-                    fake = " ".join(new_words)
-                    distractors.add(fake)
+                # Try multiple lemmas for better variety
+                lemmas = [lemma.name().replace("_", " ") for lemma in syns[0].lemmas()[:3]]
+                for lemma in lemmas:
+                    if lemma.lower() != words[idx].lower() and len(lemma.split()) == 1:
+                        new_words[idx] = lemma
+                        fake = " ".join(new_words)
+                        if len(fake) > 5:  # Ensure reasonable length
+                            distractors.add(fake)
+                            break
         except:
             pass
 
-    # Quick fallback distractors
-    filler = ["different concept", "alternative idea", "other method", "various process", "multiple systems"]
+    # Better fallback distractors
+    filler = [
+        "A different approach entirely", 
+        "An alternative methodology",
+        "Various other techniques", 
+        "Multiple systems exist",
+        "Several processes are possible",
+        "Different concepts apply here",
+        "Alternative frameworks exist",
+        "Other methods are available"
+    ]
     while len(distractors) < n:
         distractors.add(random.choice(filler))
     
@@ -389,7 +426,7 @@ def main():
         """, unsafe_allow_html=True)
         
         if len(raw_text) > 50 and not raw_text.startswith("Error"):
-            max_q = min(10, max(3, page_count * 2))  # Reduced for performance
+            max_q = min(10, max(3, page_count * 2))
             
             # Quiz Page
             if st.session_state.current_page == "Quiz":
@@ -476,10 +513,85 @@ def main():
                 else:
                     st.warning("⚠️ No flashcards could be generated from this PDF.")
 
-            # Progress Page (unchanged)
+            # Progress Page - FIXED: Now properly implemented
             elif st.session_state.current_page == "Progress":
                 st.header("📊 Your Learning Progress")
-                # ... [Progress page code remains the same]
+                
+                progress = st.session_state.quiz_progress
+                
+                # Progress metrics in cards
+                col1, col2, col3, col4 = st.columns(4)
+                
+                with col1:
+                    st.markdown(f"""
+                    <div class="progress-card">
+                        <h3>Total Questions</h3>
+                        <h2>{progress['total_questions']}</h2>
+                    </div>
+                    """, unsafe_allow_html=True)
+                
+                with col2:
+                    accuracy = (progress['correct_answers'] / progress['total_questions'] * 100) if progress['total_questions'] > 0 else 0
+                    st.markdown(f"""
+                    <div class="progress-card">
+                        <h3>Accuracy</h3>
+                        <h2>{accuracy:.1f}%</h2>
+                    </div>
+                    """, unsafe_allow_html=True)
+                
+                with col3:
+                    st.markdown(f"""
+                    <div class="progress-card">
+                        <h3>Correct Answers</h3>
+                        <h2>{progress['correct_answers']}</h2>
+                    </div>
+                    """, unsafe_allow_html=True)
+                
+                with col4:
+                    st.markdown(f"""
+                    <div class="progress-card">
+                        <h3>Flashcards Studied</h3>
+                        <h2>{progress['flashcards_studied']}</h2>
+                    </div>
+                    """, unsafe_allow_html=True)
+                
+                # Progress visualization
+                if progress['total_questions'] > 0:
+                    col1, col2 = st.columns(2)
+                    
+                    with col1:
+                        # Correct vs Incorrect chart
+                        fig_correct = px.pie(
+                            values=[progress['correct_answers'], progress['incorrect_answers']],
+                            names=['Correct', 'Incorrect'],
+                            title="Correct vs Incorrect Answers",
+                            color=['Correct', 'Incorrect'],
+                            color_discrete_map={'Correct': '#38ef7d', 'Incorrect': '#ff6b6b'}
+                        )
+                        fig_correct.update_traces(textinfo='percent+label')
+                        st.plotly_chart(fig_correct, use_container_width=True)
+                    
+                    with col2:
+                        # Progress over time (simplified)
+                        st.markdown("""
+                        <div class="progress-card" style="height: 300px; display: flex; align-items: center; justify-content: center;">
+                            <div>
+                                <h3>Keep Learning! 🚀</h3>
+                                <p>Your progress is being tracked as you answer questions and study flashcards.</p>
+                            </div>
+                        </div>
+                        """, unsafe_allow_html=True)
+                
+                # Reset progress button
+                if st.button("🔄 Reset Progress", type="secondary"):
+                    st.session_state.quiz_progress = {
+                        'total_questions': 0,
+                        'correct_answers': 0,
+                        'incorrect_answers': 0,
+                        'quizzes_taken': 0,
+                        'flashcards_studied': 0
+                    }
+                    st.rerun()
 
         else:
             st.error("❌ Could not extract enough text from this PDF. Please try a different document.")
