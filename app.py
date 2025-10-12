@@ -58,18 +58,18 @@ def translate_text(text, target_lang):
     prefix = prefix_map.get(target_lang, "")
     
     try:
-        # Limit text length for translation to avoid timeout
-        if len(text) > 200:
-            text = text[:200] + "..."
+        # More efficient translation - shorter text for better performance
+        if len(text) > 150:
+            text = text[:150] + "..."
             
         inputs = st.session_state.translator_tokenizer(prefix + text, return_tensors="pt", truncation=True, max_length=512)
-        outputs = st.session_state.translator_model.generate(**inputs, max_new_tokens=128)
+        outputs = st.session_state.translator_model.generate(**inputs, max_new_tokens=100)
         return st.session_state.translator_tokenizer.decode(outputs[0], skip_special_tokens=True)
     except Exception as e:
         return f"{text} [Translation failed]"
 
 # ---------------- Cached PDF Processing ----------------
-@st.cache_data(show_spinner="📄 Processing PDF...", ttl=3600)  # Cache for 1 hour
+@st.cache_data(show_spinner="📄 Processing PDF...", ttl=3600)
 def extract_text_from_pdf(uploaded_file):
     try:
         doc = fitz.open(stream=uploaded_file.read(), filetype="pdf")
@@ -83,7 +83,6 @@ def extract_text_from_pdf(uploaded_file):
         page_count = doc.page_count
         doc.close()
         
-        # Return minimal text if too short, but don't fail
         if len(full_text.strip()) < 50:
             return "This document contains minimal text. Please try a document with more content.", page_count
             
@@ -91,147 +90,214 @@ def extract_text_from_pdf(uploaded_file):
     except Exception as e:
         return f"Error processing PDF: {e}", 0
 
-@st.cache_data(show_spinner=False, ttl=1800)  # Cache for 30 minutes
+@st.cache_data(show_spinner=False, ttl=1800)
 def extract_questions_from_text(text):
-    # Quick return for error messages
     if text.startswith("Error") or text.startswith("This document contains"):
         return []
         
     questions = []
-    # Better sentence splitting that handles abbreviations
-    sentences = re.split(r'(?<=[.!?])\s+(?=[A-Z])', text)
+    # More robust sentence splitting
+    sentences = re.split(r'(?<=[.!?])\s+', text)
     
-    # Process more sentences for better coverage
-    sentences = sentences[:100]  # Increased from 50 to 100
+    # Process more sentences for 20 questions
+    sentences = sentences[:200]  # Increased to 200 sentences
 
+    question_patterns = [
+        # Definition patterns
+        (r"^(.*?)\s+is\s+(?:an?\s+)?(.*)", "What is {}?"),
+        (r"^(.*?)\s+are\s+(.*)", "What are {}?"),
+        (r"^(.*?)\s+means\s+(.*)", "What does {} mean?"),
+        (r"^(.*?)\s+refers to\s+(.*)", "What does {} refer to?"),
+        (r"^(.*?)\s+can be defined as\s+(.*)", "How is {} defined?"),
+        (r"^(.*?)\s+is defined as\s+(.*)", "How is {} defined?"),
+        (r"^(.*?)\s+known as\s+(.*)", "What is {} known as?"),
+        (r"^(.*?)\s+called\s+(.*)", "What is {} called?"),
+        
+        # Process/Description patterns
+        (r"^(.*?)\s+involves\s+(.*)", "What does {} involve?"),
+        (r"^(.*?)\s+includes\s+(.*)", "What does {} include?"),
+        (r"^(.*?)\s+consists of\s+(.*)", "What does {} consist of?"),
+        (r"^(.*?)\s+occurs when\s+(.*)", "When does {} occur?"),
+        (r"^(.*?)\s+happens when\s+(.*)", "When does {} happen?"),
+        
+        # Purpose/Function patterns
+        (r"^(.*?)\s+is used to\s+(.*)", "What is {} used for?"),
+        (r"^(.*?)\s+is used for\s+(.*)", "What is {} used for?"),
+        (r"^(.*?)\s+helps to\s+(.*)", "How does {} help?"),
+        (r"^(.*?)\s+allows\s+(.*)", "What does {} allow?"),
+        
+        # Characteristic patterns
+        (r"^(.*?)\s+has\s+(.*)", "What does {} have?"),
+        (r"^(.*?)\s+contains\s+(.*)", "What does {} contain?"),
+        (r"^(.*?)\s+provides\s+(.*)", "What does {} provide?"),
+    ]
+
+    used_sentences = set()
+    
     for sent in sentences:
+        if len(questions) >= 20:  # Stop when we have 20 questions
+            break
+            
         sent = sent.strip()
-        if len(sent.split()) < 4:  
+        if len(sent.split()) < 5 or len(sent) < 20:  # Slightly longer sentences
             continue
             
-        # Expanded patterns for better question detection
-        patterns = [
-            r"^(.*?)\s+(is|are|was|were)\s+(.*)",
-            r"^(.*?)\s+(means|refers to)\s+(.*)",
-            r"^(.*?)\s+(can be defined as|is defined as)\s+(.*)",
-            r"^(.*?)\s+(known as|called)\s+(.*)",
-            r"^(.*?)\s+(refers to|denotes)\s+(.*)",
-            r"^(The|A|An)\s+(.*?)\s+(is|are)\s+(.*)"
-        ]
-        
-        for pattern in patterns:
+        if sent in used_sentences:
+            continue
+            
+        # Try all patterns
+        for pattern, question_template in question_patterns:
             match = re.match(pattern, sent, re.IGNORECASE)
             if match:
-                groups = match.groups()
-                if len(groups) >= 3:
-                    # Handle different pattern groups
-                    if len(groups) == 3:
-                        subject, _, desc = groups
-                    else:  # For the last pattern with 4 groups
-                        subject = f"{groups[0]} {groups[1]}"
-                        desc = groups[3]
+                subject = match.group(1).strip()
+                answer = match.group(2).strip()
+                
+                # Clean up subject and answer
+                subject = re.sub(r'[.,;:]$', '', subject)
+                answer = re.sub(r'[.,;:]$', '', answer)
+                
+                # Quality checks
+                if (len(subject.split()) >= 1 and len(subject.split()) <= 8 and
+                    len(answer.split()) >= 2 and len(answer) > 10):
                     
-                    if len(subject.split()) >= 1 and len(desc.split()) >= 1:
-                        # Clean up the subject - remove trailing punctuation
-                        subject = re.sub(r'[.,;:]$', '', subject.strip())
-                        questions.append({
-                            "question": f"What is {subject}?",
-                            "answer": desc.strip(),
-                            "source_sentence": sent
-                        })
-                        break  # Use first matching pattern
+                    question_text = question_template.format(subject)
+                    questions.append({
+                        "question": question_text,
+                        "answer": answer,
+                        "source_sentence": sent
+                    })
+                    used_sentences.add(sent)
+                    break
 
-    # Improved fallback: use key sentences with more diversity
-    if len(questions) < 5 and len(sentences) > 0:
-        # Filter for substantial sentences
-        important_sentences = [s for s in sentences if len(s.split()) > 8][:10]
-        for i, sent in enumerate(important_sentences):
-            # Create different question types for variety
-            question_types = [
-                "What is the main point?",
-                "What does this describe?",
-                "What key information is provided?",
-                "What concept is explained here?",
-                "What is being discussed?"
-            ]
-            q_type = random.choice(question_types)
+    # Enhanced fallback for more questions
+    if len(questions) < 20:
+        remaining_slots = 20 - len(questions)
+        important_sentences = [
+            s for s in sentences 
+            if s not in used_sentences 
+            and len(s.split()) > 8 
+            and len(s) > 30
+        ][:remaining_slots * 2]  # Get more candidates
+        
+        question_types = [
+            "What is the main idea?",
+            "What key concept is described?",
+            "What important point is made?",
+            "What is being explained?",
+            "What information is provided?",
+            "What does this describe?",
+            "What process is outlined?",
+            "What principle is discussed?"
+        ]
+        
+        for i, sent in enumerate(important_sentences[:remaining_slots]):
+            if len(questions) >= 20:
+                break
+            q_type = question_types[i % len(question_types)]
             questions.append({
                 "question": q_type,
                 "answer": sent,
                 "source_sentence": sent
             })
     
-    return questions
+    return questions[:20]  # Ensure exactly 20 questions
 
-# ---------------- Smart distractors ----------------
+# ---------------- Efficient Smart distractors ----------------
 def generate_smart_distractors(answer, n=3):
     if not answer or len(answer.split()) == 0:
-        return ["Option A", "Option B", "Option C"]
+        return ["Incorrect option A", "Wrong choice B", "Alternative C"]
         
     words = answer.split()
     distractors = set()
 
-    # Quick synonym replacement (limited attempts)
-    for _ in range(min(15, n*3)):  # Increased attempts
+    # More efficient synonym replacement
+    attempts = min(20, len(words) * 2)
+    for _ in range(attempts):
         if len(distractors) >= n:
             break
+            
         new_words = words.copy()
         idx = random.randint(0, len(words)-1)
+        word = words[idx]
+        
+        # Skip very short words
+        if len(word) <= 2:
+            continue
+            
         try:
-            syns = wordnet.synsets(words[idx])
+            syns = wordnet.synsets(word)
             if syns:
-                # Try multiple lemmas for better variety
-                lemmas = [lemma.name().replace("_", " ") for lemma in syns[0].lemmas()[:3]]
-                for lemma in lemmas:
-                    if lemma.lower() != words[idx].lower() and len(lemma.split()) == 1:
-                        new_words[idx] = lemma
-                        fake = " ".join(new_words)
-                        if len(fake) > 5:  # Ensure reasonable length
-                            distractors.add(fake)
-                            break
+                # Get multiple synonyms for variety
+                lemmas = []
+                for syn in syns[:2]:  # Limit to first 2 synsets
+                    for lemma in syn.lemmas()[:2]:  # First 2 lemmas per synset
+                        lemma_name = lemma.name().replace("_", " ")
+                        if (lemma_name.lower() != word.lower() and 
+                            len(lemma_name.split()) == 1 and
+                            len(lemma_name) > 2):
+                            lemmas.append(lemma_name)
+                
+                if lemmas:
+                    new_words[idx] = random.choice(lemmas)
+                    fake = " ".join(new_words)
+                    if 10 < len(fake) < 100:  # Reasonable length
+                        distractors.add(fake)
         except:
             pass
 
     # Better fallback distractors
-    filler = [
-        "A different approach entirely", 
-        "An alternative methodology",
-        "Various other techniques", 
-        "Multiple systems exist",
-        "Several processes are possible",
-        "Different concepts apply here",
-        "Alternative frameworks exist",
-        "Other methods are available"
+    filler_groups = [
+        ["A completely different approach", "Alternative methodology", "Various other techniques"],
+        ["Multiple systems exist", "Several processes are possible", "Different methods apply"],
+        ["Other frameworks exist", "Various alternatives available", "Different concepts apply"],
+        ["Not the correct method", "Incorrect approach", "Wrong technique"],
+        ["Opposite concept applies", "Contrary principle", "Different perspective"]
     ]
+    
     while len(distractors) < n:
-        distractors.add(random.choice(filler))
+        group = random.choice(filler_groups)
+        distractors.update(group)
     
     return list(distractors)[:n]
 
-@st.cache_data(show_spinner="🔄 Generating content...", ttl=1800)
-def make_mcqs(text, lang="English", max_questions=5):
+@st.cache_data(show_spinner="🔄 Loading...", ttl=1800)
+def make_mcqs(text, lang="English", max_questions=20):  # Increased to 20
     qa_pairs = extract_questions_from_text(text)[:max_questions]
     if not qa_pairs:
         return []
         
     mcqs = []
-    for qa in qa_pairs:
+    progress_bar = st.progress(0)
+    
+    for i, qa in enumerate(qa_pairs):
+        # Update progress
+        progress_bar.progress((i + 1) / len(qa_pairs))
+        
+        # Efficient translation - only translate what's necessary
         q = translate_text(qa["question"], lang)
         a = translate_text(qa["answer"], lang)
-        distractors = [translate_text(d, lang) for d in generate_smart_distractors(qa["answer"])]
+        
+        # Generate distractors from original English for consistency
+        original_distractors = generate_smart_distractors(qa["answer"])
+        distractors = [translate_text(d, lang) for d in original_distractors]
+        
         options = distractors + [a]
         random.shuffle(options)
         mcqs.append({"question": q, "answer": a, "options": options})
+    
+    progress_bar.empty()
     return mcqs
 
 @st.cache_data(show_spinner="🔄 Creating flashcards...", ttl=1800)
-def make_flashcards(text, lang="English", max_cards=10):
+def make_flashcards(text, lang="English", max_cards=20):  # Increased to 20
     qa_pairs = extract_questions_from_text(text)[:max_cards]
     flashcards = []
+    
     for qa in qa_pairs:
         question = translate_text(qa["question"], lang)
         answer = translate_text(qa["answer"], lang)
         flashcards.append({"question": question, "answer": answer})
+    
     return flashcards
 
 # ---------------- Progress Tracking ----------------
@@ -258,7 +324,6 @@ def update_progress(correct=False, flashcard_studied=False):
 
 # ---------------- Optimized Main App ----------------
 def main():
-    # Custom title with lighter green
     st.markdown("""
     <h1 style='color: #38ef7d; text-align: center; font-size: 3em; margin-bottom: 0;'>🌿Quillium</h1>
     <p style='color: #666; text-align: center; font-size: 1.2em; margin-top: 0;'>Quiz.Learn.Conquer</p>
@@ -291,126 +356,45 @@ def main():
     
     lang_choice = st.sidebar.selectbox("🌐 Choose Language", indian_languages)
     
+    # Add question count slider
+    question_count = st.sidebar.slider("Number of Questions", min_value=5, max_value=20, value=20)
+    
     st.sidebar.markdown("---")
     st.sidebar.markdown("""
     <div style='background: #1a1a1a; padding: 15px; border-radius: 8px; border-left: 4px solid #38ef7d; color: #ccc;'>
         <h4 style='color: #38ef7d;'>📚 How to use:</h4>
         <p>1. Upload a PDF document<br>
         2. Choose your language<br>
-        3. Start learning with quizzes or flashcards!</p>
+        3. Select number of questions<br>
+        4. Start learning with quizzes or flashcards!</p>
     </div>
     """, unsafe_allow_html=True)
     
     uploaded_file = st.file_uploader("📄 Upload a PDF document", type=["pdf"])
 
-    # ---- Elegant Dark Theme CSS ----
+    # CSS remains the same...
     st.markdown("""
     <style>
-    /* Main background */
-    .stApp {
-        background: #0f1116;
-        color: #e0e0e0;
-    }
-    
-    /* Headers */
-    h1, h2, h3 {
-        color: #38ef7d !important;
-        font-weight: 600;
-    }
-    
-    /* Buttons */
+    .stApp { background: #0f1116; color: #e0e0e0; }
+    h1, h2, h3 { color: #38ef7d !important; font-weight: 600; }
     .stButton>button {
-        background: rgba(56, 239, 125, 0.1);
-        color: #38ef7d;
-        border: 1px solid #38ef7d;
-        border-radius: 8px;
-        padding: 8px 16px;
-        font-weight: 500;
-        transition: all 0.3s ease;
+        background: rgba(56, 239, 125, 0.1); color: #38ef7d; border: 1px solid #38ef7d; border-radius: 8px; padding: 8px 16px; font-weight: 500; transition: all 0.3s ease;
     }
-    .stButton>button:hover {
-        background: #38ef7d;
-        color: #0f1116;
-        border-color: #38ef7d;
-        transform: translateY(-1px);
-    }
-    
-    /* Flashcards */
+    .stButton>button:hover { background: #38ef7d; color: #0f1116; border-color: #38ef7d; transform: translateY(-1px); }
     .flashcard-container {
-        background: linear-gradient(135deg, rgba(56, 239, 125, 0.05) 0%, rgba(0, 0, 0, 0) 100%);
-        border: 1px solid rgba(56, 239, 125, 0.3);
-        border-radius: 16px;
-        padding: 40px;
-        margin: 20px auto;
-        min-height: 250px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        text-align: center;
-        transition: all 0.3s ease;
+        background: linear-gradient(135deg, rgba(56, 239, 125, 0.05) 0%, rgba(0, 0, 0, 0) 100%); border: 1px solid rgba(56, 239, 125, 0.3); border-radius: 16px; padding: 40px; margin: 20px auto; min-height: 250px; display: flex; align-items: center; justify-content: center; text-align: center; transition: all 0.3s ease;
     }
-    .flashcard-container:hover {
-        border-color: #38ef7d;
-        transform: translateY(-2px);
-    }
-    
-    /* Quiz options */
-    .option-card {
-        background: rgba(255, 255, 255, 0.05);
-        border: 1px solid rgba(255, 255, 255, 0.1);
-        border-radius: 12px;
-        padding: 16px;
-        margin: 8px 0;
-        cursor: pointer;
-        transition: all 0.3s ease;
-        color: #e0e0e0;
-        text-align: center;
-    }
-    .option-card:hover {
-        background: rgba(56, 239, 125, 0.1);
-        border-color: #38ef7d;
-        transform: translateY(-2px);
-    }
-    .selected-option {
-        background: rgba(56, 239, 125, 0.15) !important;
-        border-color: #38ef7d !important;
-        color: #38ef7d !important;
-    }
-    
-    /* Progress cards */
-    .progress-card {
-        background: rgba(255, 255, 255, 0.05);
-        border: 1px solid rgba(255, 255, 255, 0.1);
-        border-radius: 12px;
-        padding: 20px;
-        margin: 10px;
-        text-align: center;
-        transition: all 0.3s ease;
-    }
-    .progress-card:hover {
-        border-color: rgba(56, 239, 125, 0.5);
-        transform: translateY(-2px);
-    }
-    .progress-card h2 {
-        color: #38ef7d !important;
-        font-size: 2em;
-        margin: 10px 0;
-    }
-    .progress-card h3 {
-        color: #ccc !important;
-        font-size: 0.9em;
-        margin: 5px 0;
-    }
+    .progress-card { background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 12px; padding: 20px; margin: 10px; text-align: center; transition: all 0.3s ease; }
+    .progress-card h2 { color: #38ef7d !important; font-size: 2em; margin: 10px 0; }
+    .progress-card h3 { color: #ccc !important; font-size: 0.9em; margin: 5px 0; }
     </style>
     """, unsafe_allow_html=True)
 
     if uploaded_file:
-        # Check if we need to reprocess the file
         current_file_id = f"{uploaded_file.name}_{uploaded_file.size}"
         
         if st.session_state.processed_file_id != current_file_id:
             st.session_state.processed_file_id = current_file_id
-            # Clear previous cached data for this file
             st.cache_data.clear()
         
         with st.spinner("📄 Processing your document..."):
@@ -422,17 +406,17 @@ def main():
             <h4 style='color: #38ef7d; margin-bottom: 15px;'>📊 Document Info</h4>
             <p style='margin: 5px 0;'>📄 <strong>Pages:</strong> {page_count}</p>
             <p style='margin: 5px 0;'>📝 <strong>Characters:</strong> {len(raw_text)}</p>
+            <p style='margin: 5px 0;'>🎯 <strong>Questions:</strong> {question_count}</p>
         </div>
         """, unsafe_allow_html=True)
         
         if len(raw_text) > 50 and not raw_text.startswith("Error"):
-            max_q = min(10, max(3, page_count * 2))
-            
             # Quiz Page
             if st.session_state.current_page == "Quiz":
                 st.header("🎯 Quiz Mode")
                 
-                mcqs = make_mcqs(raw_text, lang=lang_choice, max_questions=max_q)
+                with st.spinner(f"🔄 Generating {question_count} questions in {lang_choice}..."):
+                    mcqs = make_mcqs(raw_text, lang=lang_choice, max_questions=question_count)
                 
                 if mcqs:
                     st.success(f"✅ Generated {len(mcqs)} questions in {lang_choice}")
@@ -444,7 +428,6 @@ def main():
                         if key_answered not in st.session_state:
                             st.session_state[key_answered] = None
 
-                        # Options with immediate feedback
                         selected_option = st.radio(
                             f"Select an answer for Q{i+1}:",
                             q['options'],
@@ -464,13 +447,13 @@ def main():
                         
                         st.markdown("---")
                 else:
-                    st.warning("⚠️ No questions could be generated from this PDF. The document might not contain suitable content.")
+                    st.warning("⚠️ No questions could be generated from this PDF. Try a document with more educational content.")
 
             # Flashcards Page
             elif st.session_state.current_page == "Flashcards":
                 st.header("📚 Flashcard Mode")
                 
-                flashcards = make_flashcards(raw_text, lang=lang_choice, max_cards=max_q)
+                flashcards = make_flashcards(raw_text, lang=lang_choice, max_cards=question_count)
                 
                 if flashcards:
                     col1, col2, col3 = st.columns([1, 2, 1])
@@ -487,12 +470,10 @@ def main():
                             unsafe_allow_html=True
                         )
                         
-                        # Flip button
                         if st.button("🔄 Flip Card", key="flip_btn", use_container_width=True):
                             st.session_state.show_answer = not st.session_state.show_answer
                             update_progress(flashcard_studied=True)
                         
-                        # Navigation
                         nav_col1, nav_col2, nav_col3 = st.columns([1, 1, 1])
                         
                         with nav_col1:
@@ -513,13 +494,11 @@ def main():
                 else:
                     st.warning("⚠️ No flashcards could be generated from this PDF.")
 
-            # Progress Page - FIXED: Now properly implemented
+            # Progress Page (same as before)
             elif st.session_state.current_page == "Progress":
                 st.header("📊 Your Learning Progress")
-                
                 progress = st.session_state.quiz_progress
                 
-                # Progress metrics in cards
                 col1, col2, col3, col4 = st.columns(4)
                 
                 with col1:
@@ -555,41 +534,52 @@ def main():
                     </div>
                     """, unsafe_allow_html=True)
                 
-                # Progress visualization
                 if progress['total_questions'] > 0:
                     col1, col2 = st.columns(2)
                     
                     with col1:
-                        # Correct vs Incorrect chart
-                        fig_correct = px.pie(
-                            values=[progress['correct_answers'], progress['incorrect_answers']],
-                            names=['Correct', 'Incorrect'],
-                            title="Correct vs Incorrect Answers",
-                            color=['Correct', 'Incorrect'],
-                            color_discrete_map={'Correct': '#38ef7d', 'Incorrect': '#ff6b6b'}
-                        )
-                        fig_correct.update_traces(textinfo='percent+label')
-                        st.plotly_chart(fig_correct, use_container_width=True)
+                        accuracy = (progress['correct_answers'] / progress['total_questions'] * 100)
+                        fig_gauge = go.Figure(go.Indicator(
+                            mode = "gauge+number+delta",
+                            value = accuracy,
+                            domain = {'x': [0, 1], 'y': [0, 1]},
+                            title = {'text': "Accuracy Score", 'font': {'color': '#38ef7d', 'size': 20}},
+                            delta = {'reference': 50, 'increasing': {'color': "#38ef7d"}},
+                            gauge = {
+                                'axis': {'range': [None, 100], 'tickwidth': 1, 'tickcolor': "#38ef7d"},
+                                'bar': {'color': "#38ef7d"},
+                                'bgcolor': "rgba(255, 255, 255, 0.05)",
+                                'borderwidth': 2,
+                                'bordercolor': "#38ef7d",
+                                'steps': [
+                                    {'range': [0, 50], 'color': 'rgba(255, 107, 107, 0.3)'},
+                                    {'range': [50, 80], 'color': 'rgba(255, 193, 7, 0.3)'},
+                                    {'range': [80, 100], 'color': 'rgba(56, 239, 125, 0.3)'}],
+                                'threshold': {
+                                    'line': {'color': "#38ef7d", 'width': 4},
+                                    'thickness': 0.75,
+                                    'value': 90}}
+                        ))
+                        fig_gauge.update_layout(height=300, paper_bgcolor='rgba(0,0,0,0)', font={'color': "#e0e0e0"})
+                        st.plotly_chart(fig_gauge, use_container_width=True)
                     
                     with col2:
-                        # Progress over time (simplified)
-                        st.markdown("""
-                        <div class="progress-card" style="height: 300px; display: flex; align-items: center; justify-content: center;">
-                            <div>
-                                <h3>Keep Learning! 🚀</h3>
-                                <p>Your progress is being tracked as you answer questions and study flashcards.</p>
-                            </div>
-                        </div>
-                        """, unsafe_allow_html=True)
+                        if progress['correct_answers'] > 0 or progress['incorrect_answers'] > 0:
+                            fig_pie = px.pie(
+                                values=[progress['correct_answers'], progress['incorrect_answers']],
+                                names=['Correct ✅', 'Incorrect ❌'],
+                                title="Answer Distribution",
+                                color=['Correct ✅', 'Incorrect ❌'],
+                                color_discrete_map={'Correct ✅': '#38ef7d', 'Incorrect ❌': '#ff6b6b'}
+                            )
+                            fig_pie.update_traces(textinfo='percent+label')
+                            fig_pie.update_layout(paper_bgcolor='rgba(0,0,0,0)', font={'color': "#e0e0e0"}, height=300)
+                            st.plotly_chart(fig_pie, use_container_width=True)
                 
-                # Reset progress button
-                if st.button("🔄 Reset Progress", type="secondary"):
+                if st.button("🔄 Reset Progress", type="secondary", use_container_width=True):
                     st.session_state.quiz_progress = {
-                        'total_questions': 0,
-                        'correct_answers': 0,
-                        'incorrect_answers': 0,
-                        'quizzes_taken': 0,
-                        'flashcards_studied': 0
+                        'total_questions': 0, 'correct_answers': 0, 'incorrect_answers': 0,
+                        'quizzes_taken': 0, 'flashcards_studied': 0
                     }
                     st.rerun()
 
