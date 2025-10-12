@@ -5,3 +5,5 @@ torch>=2.1.0
 pyttsx3>=2.90
 sentencepiece
 nltk
+pandas
+plotly
